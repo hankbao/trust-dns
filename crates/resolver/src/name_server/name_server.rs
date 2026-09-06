@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 use std::fmt::{self, Debug, Formatter};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use futures::{future, Future};
@@ -30,7 +30,8 @@ use name_server::{ConnectionHandle, ConnectionProvider, StandardConnection};
 pub struct NameServer<C: DnsHandle, P: ConnectionProvider<ConnHandle = C>> {
     config: NameServerConfig,
     options: ResolverOpts,
-    client: Option<C>,
+    // shared by every clone, so the connection a query establishes outlives that query
+    client: Arc<Mutex<Option<C>>>,
     state: Arc<NameServerState>,
     stats: Arc<NameServerStats>,
     conn_provider: P,
@@ -57,7 +58,7 @@ impl<C: DnsHandle, P: ConnectionProvider<ConnHandle = C>> NameServer<C, P> {
         NameServer {
             config,
             options,
-            client: None,
+            client: Arc::new(Mutex::new(None)),
             state: Arc::new(NameServerState::init(None)),
             stats: Arc::new(NameServerStats::default()),
             conn_provider,
@@ -74,35 +75,39 @@ impl<C: DnsHandle, P: ConnectionProvider<ConnHandle = C>> NameServer<C, P> {
         NameServer {
             config,
             options,
-            client: Some(client),
+            client: Arc::new(Mutex::new(Some(client))),
             state: Arc::new(NameServerState::init(None)),
             stats: Arc::new(NameServerStats::default()),
             conn_provider,
         }
     }
 
-    /// This will return a mutable client to allows for sending messages.
+    /// Returns a handle to the client shared by every clone of this NameServer.
     ///
-    /// If the connection is in a failed state, then this will establish a new connection
-    fn connected_mut_client(&mut self) -> ProtoResult<&mut C> {
+    /// If there is no connection yet, or it is in a failed state, a new one is established
+    /// first and stored for the other clones to reuse.
+    fn connected_client(&self) -> ProtoResult<C> {
+        // a poisoned lock only means another clone panicked while connecting; the slot still
+        // holds either nothing or a usable client, so recover the guard and carry on
+        let mut client = self.client.lock().unwrap_or_else(|e| e.into_inner());
+
         // if this is in a failure state
-        if self.state.is_failed() || self.client.is_none() {
+        if self.state.is_failed() || client.is_none() {
             debug!("reconnecting: {:?}", self.config);
 
-            // reinitialize the mutex (in case it was poisoned before)
+            // reset the shared state in place so every clone sees the new connection
             // TODO: we need the local EDNS options
-            self.state = Arc::new(NameServerState::init(None));
+            self.state.reinit(None);
 
             // establish a new connection
-            self.client = Some(
+            *client = Some(
                 self.conn_provider
                     .new_connection(&self.config, &self.options),
             );
         }
 
-        Ok(self
-            .client
-            .as_mut()
+        Ok((*client)
+            .clone()
             .expect("bad state, client should be connected"))
     }
 }
@@ -129,12 +134,11 @@ where
         let state2 = self.state.clone();
 
         // if state is failed, return future::err(), unless retry delay expired...
-        let client = match self.connected_mut_client() {
+        let mut client = match self.connected_client() {
             Ok(client) => client,
             Err(e) => return Box::new(future::err(e)) as Self::Response,
         };
 
-        // Becuase a Poisoned lock error could have occured, make sure to create a new Mutex...
         Box::new(
             client
                 .send(request)
@@ -242,17 +246,92 @@ mod tests {
     extern crate env_logger;
 
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     use futures::future;
     use tokio::runtime::current_thread::Runtime;
 
-    use proto::op::{Query, ResponseCode};
+    use proto::op::{Message, Query, ResponseCode};
     use proto::rr::{Name, RecordType};
     use proto::xfer::{DnsHandle, DnsRequestOptions};
 
     use super::*;
     use config::Protocol;
+
+    /// Counts connections and can be told to make every send fail.
+    #[derive(Clone, Default)]
+    struct CountingProvider {
+        connections: Arc<AtomicUsize>,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl ConnectionProvider for CountingProvider {
+        type ConnHandle = MockClient;
+
+        fn new_connection(&self, _: &NameServerConfig, _: &ResolverOpts) -> MockClient {
+            self.connections.fetch_add(1, Ordering::SeqCst);
+            MockClient {
+                fail: self.fail.clone(),
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct MockClient {
+        fail: Arc<AtomicBool>,
+    }
+
+    impl DnsHandle for MockClient {
+        type Response = Box<dyn Future<Item = DnsResponse, Error = ProtoError> + Send>;
+
+        fn send<R: Into<DnsRequest>>(&mut self, _: R) -> Self::Response {
+            if self.fail.load(Ordering::SeqCst) {
+                Box::new(future::err(ProtoError::from("mock failure")))
+            } else {
+                Box::new(future::ok(Message::new().into()))
+            }
+        }
+    }
+
+    /// Queries through a fresh clone, the way the pool does for every request.
+    fn lookup_via_clone(
+        name_server: &NameServer<MockClient, CountingProvider>,
+        io_loop: &mut Runtime,
+    ) -> Result<DnsResponse, ProtoError> {
+        let mut clone = name_server.clone();
+        let name = Name::parse("www.example.com.", None).unwrap();
+        io_loop.block_on(clone.lookup(
+            Query::query(name, RecordType::A),
+            DnsRequestOptions::default(),
+        ))
+    }
+
+    #[test]
+    fn clones_share_one_client() {
+        let provider = CountingProvider::default();
+        let config = NameServerConfig {
+            socket_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 53),
+            protocol: Protocol::Udp,
+            tls_dns_name: None,
+        };
+        let name_server =
+            NameServer::new_with_provider(config, ResolverOpts::default(), provider.clone());
+        let mut io_loop = Runtime::new().unwrap();
+
+        // two queries through two clones must not open two connections
+        lookup_via_clone(&name_server, &mut io_loop).expect("first lookup");
+        lookup_via_clone(&name_server, &mut io_loop).expect("second lookup");
+        assert_eq!(provider.connections.load(Ordering::SeqCst), 1);
+
+        // a failure is visible to every clone, so the next query reconnects exactly once
+        provider.fail.store(true, Ordering::SeqCst);
+        assert!(lookup_via_clone(&name_server, &mut io_loop).is_err());
+        provider.fail.store(false, Ordering::SeqCst);
+        lookup_via_clone(&name_server, &mut io_loop).expect("lookup after failure");
+        lookup_via_clone(&name_server, &mut io_loop).expect("lookup after reconnect");
+        assert_eq!(provider.connections.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn test_name_server() {
