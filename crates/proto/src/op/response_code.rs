@@ -122,6 +122,9 @@ pub enum ResponseCode {
 
     /// Bad/missing server cookie [draft-ietf-dnsop-cookies](https://tools.ietf.org/html/draft-ietf-dnsop-cookies-10)
     BADCOOKIE,
+
+    /// An unknown or unregistered response code was received.
+    Unknown(u16),
     // 24-3840      Unassigned
     // 3841-4095    Reserved for Private Use                        [RFC6895]
     // 4096-65534   Unassigned
@@ -167,6 +170,7 @@ impl ResponseCode {
             ResponseCode::BADALG => "Algorithm not supported", // 21    BADALG        Algorithm not supported             [RFC2930]
             ResponseCode::BADTRUNC => "Bad truncation", // 22    BADTRUNC      Bad Truncation                      [RFC4635]
             ResponseCode::BADCOOKIE => "Bad server cookie", // 23    BADCOOKIE (TEMPORARY - registered 2015-07-26, expires 2016-07-26)    Bad/missing server cookie    [draft-ietf-dnsop-cookies]
+            ResponseCode::Unknown(_) => "Unknown response code",
         }
     }
 }
@@ -217,6 +221,7 @@ impl From<ResponseCode> for u16 {
             ResponseCode::BADTRUNC => 22, // 22  BADTRUNC  Bad Truncation                         [RFC4635]
             // 23  BADCOOKIE (TEMPORARY - registered 2015-07-26, expires 2016-07-26)    Bad/missing server cookie    [draft-ietf-dnsop-cookies]
             ResponseCode::BADCOOKIE => 23,
+            ResponseCode::Unknown(code) => code,
         }
     }
 }
@@ -258,7 +263,37 @@ impl From<u16> for ResponseCode {
             21 => ResponseCode::BADALG, // 21    BADALG    Algorithm not supported              [RFC2930]
             22 => ResponseCode::BADTRUNC, // 22    BADTRUNC  Bad Truncation                       [RFC4635]
             23 => ResponseCode::BADCOOKIE, // 23    BADCOOKIE (TEMPORARY - registered 2015-07-26, expires 2016-07-26)    Bad/missing server cookie    [draft-ietf-dnsop-cookies]
-            _ => unimplemented!(),
+            code => ResponseCode::Unknown(code),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(code: u16) -> ResponseCode {
+        // the inherent `from(high, low)` shadows `From<u16>::from`
+        <ResponseCode as From<u16>>::from(code)
+    }
+
+    #[test]
+    fn unknown_codes_round_trip_instead_of_panicking() {
+        // 11-15 are unassigned 4-bit codes a server can still put on the wire
+        for code in 11u16..=15 {
+            assert_eq!(decode(code), ResponseCode::Unknown(code));
+            assert_eq!(u16::from(ResponseCode::Unknown(code)), code);
+        }
+        // an EDNS extended code nobody has registered
+        assert_eq!(decode(4000), ResponseCode::Unknown(4000));
+        assert_eq!(ResponseCode::from(0xFF, 0xF), ResponseCode::Unknown(0xFFF));
+    }
+
+    #[test]
+    fn known_codes_are_unchanged() {
+        assert_eq!(decode(0), ResponseCode::NoError);
+        assert_eq!(decode(3), ResponseCode::NXDomain);
+        assert_eq!(decode(23), ResponseCode::BADCOOKIE);
+        assert_eq!(u16::from(ResponseCode::from(1, 0)), 16);
     }
 }
