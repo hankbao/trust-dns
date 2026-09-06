@@ -207,8 +207,27 @@ impl ProtoError {
 
 impl Clone for ProtoError {
     fn clone(&self) -> Self {
+        let kind = self.inner.get_context().clone();
+
+        // `Io` is the one kind whose cause carries something a caller acts on: the OS error.
+        // A clone must keep it — one connect error is cloned to every request waiting on that
+        // connection (see `xfer::dns_exchange`), and a resolver that cannot tell "out of file
+        // descriptors" from any other I/O failure cannot react to it.
+        if let ProtoErrorKind::Io = kind {
+            if let Some(io) = Fail::cause(&self.inner).and_then(|c| c.downcast_ref::<io::Error>()) {
+                let cause = match io.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => io::Error::new(io.kind(), io.to_string()),
+                };
+
+                return ProtoError {
+                    inner: cause.context(kind),
+                };
+            }
+        }
+
         ProtoError {
-            inner: Context::new(self.inner.get_context().clone()),
+            inner: Context::new(kind),
         }
     }
 }
@@ -439,3 +458,34 @@ impl Clone for ProtoErrorKind {
 pub trait FromProtoError: From<ProtoError> + Fail + Clone {}
 
 impl<E> FromProtoError for E where E: From<ProtoError> + Fail + Clone {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `EMFILE`: the process is out of file descriptors.
+    const EMFILE: i32 = 24;
+
+    fn io_cause(error: &ProtoError) -> Option<&io::Error> {
+        Fail::cause(error).and_then(|c| c.downcast_ref::<io::Error>())
+    }
+
+    #[test]
+    fn a_cloned_io_error_keeps_its_os_code() {
+        let error = ProtoError::from(io::Error::from_raw_os_error(EMFILE));
+        let clone = error.clone();
+
+        let cause = io_cause(&clone).expect("the clone should keep an io cause");
+        assert_eq!(cause.raw_os_error(), Some(EMFILE));
+    }
+
+    #[test]
+    fn a_cloned_io_error_without_an_os_code_keeps_its_kind() {
+        let error = ProtoError::from(io::Error::new(io::ErrorKind::BrokenPipe, "no pipe"));
+        let clone = error.clone();
+
+        let cause = io_cause(&clone).expect("the clone should keep an io cause");
+        assert_eq!(cause.raw_os_error(), None);
+        assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+    }
+}

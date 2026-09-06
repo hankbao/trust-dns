@@ -209,6 +209,7 @@ impl TcpStream<TokioTcpStream> {
         Box<dyn Future<Item = TcpStream<TokioTcpStream>, Error = io::Error> + Send>,
         BufStreamHandle,
     ) {
+        use futures::future;
         use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
         let (message_sender, outbound_messages) = unbounded();
@@ -216,8 +217,15 @@ impl TcpStream<TokioTcpStream> {
 
         let socket = match name_server {
             SocketAddr::V4(_) => {
-                let s = Socket::new(Domain::ipv4(), Type::stream(), Some(Protocol::tcp()))
-                    .expect("Failed to create ipv4 TCP socket");
+                // A socket that cannot be created (the process is out of descriptors, typically)
+                // fails this connection through its future instead of aborting the process.
+                let s = match Socket::new(Domain::ipv4(), Type::stream(), Some(Protocol::tcp())) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        debug!("failed to create ipv4 TCP socket: {}", e);
+                        return (Box::new(future::err(e)), message_sender);
+                    }
+                };
                 // Windows requires a socket be bound before calling connect
                 if cfg!(windows) {
                     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
@@ -254,8 +262,13 @@ impl TcpStream<TokioTcpStream> {
                 s
             }
             SocketAddr::V6(_) => {
-                let s = Socket::new(Domain::ipv6(), Type::stream(), Some(Protocol::tcp()))
-                    .expect("Failed to create ipv6 TCP socket");
+                let s = match Socket::new(Domain::ipv6(), Type::stream(), Some(Protocol::tcp())) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        debug!("failed to create ipv6 TCP socket: {}", e);
+                        return (Box::new(future::err(e)), message_sender);
+                    }
+                };
                 // Windows requires a socket be bound before calling connect
                 if cfg!(windows) {
                     let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0);

@@ -277,8 +277,17 @@ impl Future for NextRandomUdpSocket {
 
             let socket = match zero_addr {
                 SocketAddr::V4(_) => {
-                    let s = Socket::new(Domain::ipv4(), Type::dgram(), Some(Protocol::udp()))
-                        .expect("Failed to create ipv4 UDP socket");
+                    // A socket that cannot be created (the process is out of descriptors,
+                    // typically) is not something the retry loop below can fix: fail the query
+                    // with the error instead of aborting the process.
+                    let s = match Socket::new(Domain::ipv4(), Type::dgram(), Some(Protocol::udp()))
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            debug!("failed to create ipv4 UDP socket: {}", e);
+                            return Err(e);
+                        }
+                    };
                     if let Err(e) = s.bind(&zero_addr.into()) {
                         debug!("socket bind() failed: {}", e);
                     }
@@ -311,8 +320,17 @@ impl Future for NextRandomUdpSocket {
                     s
                 }
                 SocketAddr::V6(_) => {
-                    let s = Socket::new(Domain::ipv6(), Type::dgram(), Some(Protocol::udp()))
-                        .expect("Failed to create ipv6 UDP socket");
+                    // A socket that cannot be created (the process is out of descriptors,
+                    // typically) is not something the retry loop below can fix: fail the query
+                    // with the error instead of aborting the process.
+                    let s = match Socket::new(Domain::ipv6(), Type::dgram(), Some(Protocol::udp()))
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            debug!("failed to create ipv6 UDP socket: {}", e);
+                            return Err(e);
+                        }
+                    };
                     if let Err(e) = s.bind(&zero_addr.into()) {
                         debug!("socket bind() failed: {}", e);
                     }

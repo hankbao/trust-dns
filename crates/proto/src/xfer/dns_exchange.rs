@@ -263,3 +263,84 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+    use std::io;
+
+    use failure::Fail;
+    use futures::future;
+
+    use super::*;
+    use crate::op::Message;
+    use crate::xfer::{BufDnsRequestStreamHandle, DnsHandle};
+
+    /// `EMFILE`: the process is out of file descriptors.
+    const EMFILE: i32 = 24;
+
+    /// A sender whose stream never yields: this test is decided by the connect future alone.
+    struct NeverReady;
+
+    impl fmt::Display for NeverReady {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "NeverReady")
+        }
+    }
+
+    impl Stream for NeverReady {
+        type Item = ();
+        type Error = ProtoError;
+
+        fn poll(&mut self) -> Poll<Option<()>, ProtoError> {
+            Ok(Async::NotReady)
+        }
+    }
+
+    impl DnsRequestSender for NeverReady {
+        type DnsResponseFuture = Box<dyn Future<Item = DnsResponse, Error = ProtoError> + Send>;
+
+        fn send_message(&mut self, _message: DnsRequest) -> Self::DnsResponseFuture {
+            Box::new(future::empty())
+        }
+
+        fn error_response(error: ProtoError) -> Self::DnsResponseFuture {
+            Box::new(future::err(error))
+        }
+
+        fn shutdown(&mut self) {}
+
+        fn is_shutdown(&self) -> bool {
+            false
+        }
+    }
+
+    fn os_error(error: &ProtoError) -> Option<i32> {
+        Fail::cause(error)
+            .and_then(|c| c.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error)
+    }
+
+    #[test]
+    fn a_failed_connection_reports_its_os_error_to_every_request() {
+        let connect = future::err::<NeverReady, ProtoError>(ProtoError::from(
+            io::Error::from_raw_os_error(EMFILE),
+        ));
+
+        let (exchange, handle) = DnsExchange::connect(connect);
+        let mut handle = BufDnsRequestStreamHandle::new(handle);
+        let response = handle.send(Message::new());
+        // Dropping the handle lets the fan-out finish instead of waiting for more requests.
+        drop(handle);
+
+        let connect_error = exchange.wait().err().expect("the connection should fail");
+        assert_eq!(os_error(&connect_error), Some(EMFILE));
+
+        let response_error = response.wait().err().expect("the request should fail");
+        assert_eq!(
+            os_error(&response_error),
+            Some(EMFILE),
+            "the error fanned out to the request keeps its cause"
+        );
+    }
+}
