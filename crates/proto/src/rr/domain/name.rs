@@ -978,10 +978,12 @@ impl<'r> BinDecodable<'r> for Name {
     }
 }
 
-fn read_inner<'r>(decoder: &mut BinDecoder<'r>, max_idx: Option<usize>) -> ProtoResult<Name> {
+fn read_inner<'r>(decoder: &mut BinDecoder<'r>, mut max_idx: Option<usize>) -> ProtoResult<Name> {
     let mut state: LabelParseState = LabelParseState::LabelLengthOrPointer;
     let mut labels: Vec<Label> = Vec::with_capacity(3); // most labels will be around three, e.g. www.example.com
-    let name_start = decoder.index();
+    let mut decoder_tmp;
+    let mut decoder = &mut *decoder;
+    let mut name_start = decoder.index();
     let mut run_len = 0_usize;
 
     // assume all chars are utf-8. We're doing byte-by-byte operations, no endianess issues...
@@ -990,7 +992,7 @@ fn read_inner<'r>(decoder: &mut BinDecoder<'r>, max_idx: Option<usize>) -> Proto
     // label: 03FF & slice = length; slice.next(length) = label
     // root: 0000
     loop {
-        // this protects against overlapping labels
+        // this protects against overlapping labels when chasing pointers
         if let Some(max_idx) = max_idx {
             if decoder.index() >= max_idx {
                 return Err(ProtoErrorKind::LabelOverlapsWithOther {
@@ -1073,18 +1075,14 @@ fn read_inner<'r>(decoder: &mut BinDecoder<'r>, max_idx: Option<usize>) -> Proto
                         })
                     })?;
 
-                let mut pointer = decoder.clone(location);
-                let pointed = read_inner(&mut pointer, Some(name_start))?;
-
-                for l in &*pointed.labels {
-                    if !l.is_empty() {
-                        run_len += l.len();
-                    }
-                    labels.push(l.clone());
-                }
-
-                // Pointers always finish the name, break like Root.
-                break;
+                // chase the pointer in place instead of recursing: every hop must land
+                // strictly before the name it came from, so the chain is finite and the
+                // labels it yields are collected by this same loop
+                max_idx = Some(name_start);
+                decoder_tmp = decoder.clone(location);
+                decoder = &mut decoder_tmp;
+                name_start = decoder.index();
+                LabelParseState::LabelLengthOrPointer
             }
             LabelParseState::Root => {
                 // need to pop() the 0 off the stack...
@@ -1348,6 +1346,26 @@ mod tests {
         let mut d = BinDecoder::new(&bytes);
 
         assert!(Name::read(&mut d).is_err());
+    }
+
+    #[test]
+    fn test_pointer_chain_does_not_overflow_the_stack() {
+        // "a." at offset 0, then a chain of pointers where each one points at the
+        // previous pointer, back to the label. Offsets are 14 bits wide, so this is
+        // the longest chain a message can hold: ~8k hops.
+        let mut bytes: Vec<u8> = vec![1, b'a', 0];
+        let mut previous = 0u16;
+        while bytes.len() + 2 <= 0x3FFF {
+            let here = bytes.len() as u16;
+            bytes.extend_from_slice(&[0xC0 | (previous >> 8) as u8, previous as u8]);
+            previous = here;
+        }
+
+        let mut d = BinDecoder::new(&bytes);
+        d.read_slice(previous as usize).unwrap();
+        let name = Name::read(&mut d).unwrap();
+        assert_eq!(name, Name::from_str("a.").unwrap());
+        assert_eq!(d.index(), bytes.len());
     }
 
     #[test]
