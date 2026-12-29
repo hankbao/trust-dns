@@ -412,11 +412,14 @@ impl Future for ConnectionHandleResponse {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
     use std::thread;
+    use std::time::Instant;
 
     use futures::Future;
     use tokio::runtime::current_thread::Runtime;
+    use tokio::timer::Delay;
 
     use proto::op::{Message, MessageType};
     use proto::xfer::{DnsHandle, DnsRequest, DnsRequestOptions};
@@ -484,5 +487,58 @@ mod tests {
             .block_on(handle.send(request()))
             .expect("query after the connection ended");
         server.join().expect("the server answers both queries");
+    }
+
+    #[test]
+    fn a_connection_the_peer_closed_is_made_again() {
+        // a name server on this host that answers one query per connection, with the query
+        // itself, and then closes that connection
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NameServerConfig {
+            socket_addr: server.local_addr().unwrap(),
+            protocol: Protocol::Tcp,
+            tls_dns_name: None,
+        };
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = server.accept().expect("no connection arrived");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut len = [0_u8; 2];
+                stream.read_exact(&mut len).expect("no query arrived");
+                let mut buf = vec![0_u8; usize::from(u16::from_be_bytes(len))];
+                stream.read_exact(&mut buf).unwrap();
+                let mut message = Message::from_vec(&buf).unwrap();
+                message.set_message_type(MessageType::Response);
+                stream.write_all(&len).unwrap();
+                stream.write_all(&message.to_vec().unwrap()).unwrap();
+            }
+        });
+
+        let mut handle = StandardConnection.new_connection(&config, &ResolverOpts::default());
+        let request = || DnsRequest::new(Message::new(), DnsRequestOptions::default());
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .block_on(handle.send(request()))
+            .expect("first query");
+
+        // let the connection's task see that the peer closed, which ends it
+        let has_ended = |handle: &ConnectionHandle| match *handle.0.lock().unwrap() {
+            ConnectionHandleInner::Connected { ref conn, .. } => conn.is_closed(),
+            ConnectionHandleInner::Connect(_) => panic!("the first query connected"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_ended(&handle) {
+            assert!(Instant::now() < deadline, "the closed connection never ended");
+            runtime
+                .block_on(Delay::new(Instant::now() + Duration::from_millis(10)))
+                .unwrap();
+        }
+
+        runtime
+            .block_on(handle.send(request()))
+            .expect("query after the peer closed the connection");
+        server.join().expect("the server answers on both connections");
     }
 }
