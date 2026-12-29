@@ -974,12 +974,13 @@ impl<'r> BinDecodable<'r> for Name {
     ///  all names will be stored lowercase internally.
     /// This will consume the portions of the Vec which it is reading...
     fn read(decoder: &mut BinDecoder<'r>) -> ProtoResult<Name> {
-        read_inner(decoder, None)
+        read_inner(decoder)
     }
 }
 
-fn read_inner<'r>(decoder: &mut BinDecoder<'r>, mut max_idx: Option<usize>) -> ProtoResult<Name> {
+fn read_inner<'r>(decoder: &mut BinDecoder<'r>) -> ProtoResult<Name> {
     let mut state: LabelParseState = LabelParseState::LabelLengthOrPointer;
+    let mut max_idx = None;
     let mut labels: Vec<Label> = Vec::with_capacity(3); // most labels will be around three, e.g. www.example.com
     let mut decoder_tmp;
     let mut decoder = &mut *decoder;
