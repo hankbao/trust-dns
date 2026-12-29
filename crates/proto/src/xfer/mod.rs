@@ -130,6 +130,12 @@ where
     ) -> Result<(), SendError<OneshotDnsRequest<F>>> {
         self.sender.unbounded_send(msg)
     }
+
+    /// Returns true if the receiving end is gone, so no request sent on this handle can be
+    /// answered any more
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
+    }
 }
 
 impl<F> Clone for DnsRequestStreamHandle<F>
@@ -188,6 +194,12 @@ where
     /// Construct a new BufDnsRequestStreamHandle
     pub fn new(sender: DnsRequestStreamHandle<F>) -> Self {
         BufDnsRequestStreamHandle { sender }
+    }
+
+    /// Returns true if the exchange serving this handle is gone, so no request sent on it can
+    /// be answered any more
+    pub fn is_closed(&self) -> bool {
+        self.sender.is_closed()
     }
 }
 
