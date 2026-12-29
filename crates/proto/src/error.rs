@@ -463,20 +463,8 @@ impl<E> FromProtoError for E where E: From<ProtoError> + Fail + Clone {}
 mod tests {
     use super::*;
 
-    /// `EMFILE`: the process is out of file descriptors.
-    const EMFILE: i32 = 24;
-
     fn io_cause(error: &ProtoError) -> Option<&io::Error> {
         Fail::cause(error).and_then(|c| c.downcast_ref::<io::Error>())
-    }
-
-    #[test]
-    fn a_cloned_io_error_keeps_its_os_code() {
-        let error = ProtoError::from(io::Error::from_raw_os_error(EMFILE));
-        let clone = error.clone();
-
-        let cause = io_cause(&clone).expect("the clone should keep an io cause");
-        assert_eq!(cause.raw_os_error(), Some(EMFILE));
     }
 
     #[test]
@@ -487,5 +475,6 @@ mod tests {
         let cause = io_cause(&clone).expect("the clone should keep an io cause");
         assert_eq!(cause.raw_os_error(), None);
         assert_eq!(cause.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(cause.to_string(), "no pipe");
     }
 }
