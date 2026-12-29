@@ -177,7 +177,10 @@ impl ResponseCode {
 
 impl Display for ResponseCode {
     fn fmt(&self, f: &mut Formatter) -> Result<(), fmt::Error> {
-        f.write_str(self.to_str())
+        match *self {
+            ResponseCode::Unknown(code) => write!(f, "{} ({})", self.to_str(), code),
+            _ => f.write_str(self.to_str()),
+        }
     }
 }
 
@@ -287,6 +290,11 @@ mod tests {
         // an EDNS extended code nobody has registered
         assert_eq!(decode(4000), ResponseCode::Unknown(4000));
         assert_eq!(ResponseCode::from(0xFF, 0xF), ResponseCode::Unknown(0xFFF));
+        // the raw code survives into the displayed text
+        assert_eq!(
+            ResponseCode::Unknown(13).to_string(),
+            "Unknown response code (13)"
+        );
     }
 
     #[test]
@@ -295,5 +303,6 @@ mod tests {
         assert_eq!(decode(3), ResponseCode::NXDomain);
         assert_eq!(decode(23), ResponseCode::BADCOOKIE);
         assert_eq!(u16::from(ResponseCode::from(1, 0)), 16);
+        assert_eq!(ResponseCode::NXDomain.to_string(), "Non-Existent Domain");
     }
 }
