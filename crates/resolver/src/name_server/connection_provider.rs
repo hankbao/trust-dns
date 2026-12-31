@@ -89,7 +89,7 @@ impl ConnectionProvider for StandardConnection {
 }
 
 /// The variants of all supported connections for the Resolver
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ConnectionHandleConnect {
     Udp {
         socket_addr: SocketAddr,
@@ -254,6 +254,19 @@ enum ConnectionHandleConnected {
     Https(xfer::BufDnsRequestStreamHandle<trust_dns_https::HttpsSerialResponse>),
 }
 
+impl ConnectionHandleConnected {
+    /// Returns true if the background task serving this connection has ended, so a request
+    /// sent on it would fail without reaching the name server
+    fn is_closed(&self) -> bool {
+        match self {
+            ConnectionHandleConnected::Udp(ref conn) => conn.is_closed(),
+            ConnectionHandleConnected::Tcp(ref conn) => conn.is_closed(),
+            #[cfg(feature = "dns-over-https")]
+            ConnectionHandleConnected::Https(ref https) => https.is_closed(),
+        }
+    }
+}
+
 impl DnsHandle for ConnectionHandleConnected {
     type Response = ConnectionHandleResponseInner;
 
@@ -276,26 +289,49 @@ impl DnsHandle for ConnectionHandleConnected {
 /// Allows us to wrap a connection that is either pending or already connected
 enum ConnectionHandleInner {
     Connect(Option<ConnectionHandleConnect>),
-    Connected(ConnectionHandleConnected),
+    /// An established connection, with the parameters it was made from so it can be made again
+    /// once it has ended
+    Connected {
+        params: ConnectionHandleConnect,
+        conn: ConnectionHandleConnected,
+    },
 }
 
 impl ConnectionHandleInner {
     fn send<R: Into<DnsRequest>>(&mut self, request: R) -> ConnectionHandleResponseInner {
-        loop {
-            let connected: Result<ConnectionHandleConnected, proto::error::ProtoError> = match self
-            {
-                // still need to connect, drop through
-                ConnectionHandleInner::Connect(conn) => {
-                    conn.take().expect("already connected?").connect()
+        let params = match self {
+            // still need to connect, drop through; the handle is shared, so an empty slot
+            // means an earlier request already took the connection parameters and failed
+            ConnectionHandleInner::Connect(params) => match params.take() {
+                Some(params) => params,
+                None => {
+                    return ConnectionHandleResponseInner::ProtoError(Some(
+                        proto::error::ProtoError::from("connection attempt already failed"),
+                    ))
                 }
-                ConnectionHandleInner::Connected(conn) => return conn.send(request),
-            };
+            },
+            ConnectionHandleInner::Connected { ref mut conn, .. } if !conn.is_closed() => {
+                return conn.send(request)
+            }
+            // the connection has ended, the peer closed it or its task failed; every clone of
+            // this handle shares it, so connect again with the same parameters instead of
+            // failing this and every later request on the dead connection
+            ConnectionHandleInner::Connected { ref params, .. } => {
+                debug!("connection has ended, reconnecting: {:?}", params);
+                let params = params.clone();
+                // a failed reconnect leaves the slot empty, as a failed first connect does
+                *self = ConnectionHandleInner::Connect(None);
+                params
+            }
+        };
 
-            match connected {
-                Ok(connected) => *self = ConnectionHandleInner::Connected(connected),
-                Err(e) => return ConnectionHandleResponseInner::ProtoError(Some(e)),
-            };
-            // continue to return on send...
+        match params.clone().connect() {
+            Ok(mut conn) => {
+                let response = conn.send(request);
+                *self = ConnectionHandleInner::Connected { params, conn };
+                response
+            }
+            Err(e) => ConnectionHandleResponseInner::ProtoError(Some(e)),
         }
     }
 }
@@ -371,5 +407,138 @@ impl Future for ConnectionHandleResponse {
 
     fn poll(&mut self) -> Poll<Self::Item, Self::Error> {
         self.0.poll()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+    use std::thread;
+    use std::time::Instant;
+
+    use futures::Future;
+    use tokio::runtime::current_thread::Runtime;
+    use tokio::timer::Delay;
+
+    use proto::op::{Message, MessageType};
+    use proto::xfer::{DnsHandle, DnsRequest, DnsRequestOptions};
+
+    use super::*;
+    use config::{NameServerConfig, Protocol, ResolverOpts};
+
+    #[test]
+    fn requests_sharing_a_failed_connect_get_errors() {
+        let config = NameServerConfig {
+            socket_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 53),
+            protocol: Protocol::Udp,
+            tls_dns_name: None,
+        };
+        let mut handle = StandardConnection.new_connection(&config, &ResolverOpts::default());
+        let mut other = handle.clone();
+        let request = || DnsRequest::new(Message::new(), DnsRequestOptions::default());
+
+        // both requests wait on the same not-yet-made connection
+        let first = handle.send(request());
+        let second = other.send(request());
+
+        // waiting on a plain thread leaves no default executor, so connecting fails to spawn
+        // the connection's background task; the request that comes second must get an error,
+        // not a panic on the slot the first one emptied
+        assert!(first.wait().is_err());
+        assert!(second.wait().is_err());
+    }
+
+    #[test]
+    fn a_connection_whose_task_has_ended_is_made_again() {
+        // a name server on this host that answers two queries, each with the query itself
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let config = NameServerConfig {
+            socket_addr: server.local_addr().unwrap(),
+            protocol: Protocol::Udp,
+            tls_dns_name: None,
+        };
+        let server = thread::spawn(move || {
+            let mut buf = [0_u8; 512];
+            for _ in 0..2 {
+                let (len, src) = server.recv_from(&mut buf).expect("no query arrived");
+                let mut message = Message::from_vec(&buf[..len]).unwrap();
+                message.set_message_type(MessageType::Response);
+                server.send_to(&message.to_vec().unwrap(), src).unwrap();
+            }
+        });
+
+        let mut handle = StandardConnection.new_connection(&config, &ResolverOpts::default());
+        let request = || DnsRequest::new(Message::new(), DnsRequestOptions::default());
+
+        // the first query connects, which spawns the connection's task on this runtime
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .block_on(handle.send(request()))
+            .expect("first query");
+        // dropping the runtime ends that task, as a peer closing the connection does
+        drop(runtime);
+
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .block_on(handle.send(request()))
+            .expect("query after the connection ended");
+        server.join().expect("the server answers both queries");
+    }
+
+    #[test]
+    fn a_connection_the_peer_closed_is_made_again() {
+        // a name server on this host that answers one query per connection, with the query
+        // itself, and then closes that connection
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = NameServerConfig {
+            socket_addr: server.local_addr().unwrap(),
+            protocol: Protocol::Tcp,
+            tls_dns_name: None,
+        };
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = server.accept().expect("no connection arrived");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut len = [0_u8; 2];
+                stream.read_exact(&mut len).expect("no query arrived");
+                let mut buf = vec![0_u8; usize::from(u16::from_be_bytes(len))];
+                stream.read_exact(&mut buf).unwrap();
+                let mut message = Message::from_vec(&buf).unwrap();
+                message.set_message_type(MessageType::Response);
+                stream.write_all(&len).unwrap();
+                stream.write_all(&message.to_vec().unwrap()).unwrap();
+            }
+        });
+
+        let mut handle = StandardConnection.new_connection(&config, &ResolverOpts::default());
+        let request = || DnsRequest::new(Message::new(), DnsRequestOptions::default());
+        let mut runtime = Runtime::new().unwrap();
+        runtime
+            .block_on(handle.send(request()))
+            .expect("first query");
+
+        // let the connection's task see that the peer closed, which ends it
+        let has_ended = |handle: &ConnectionHandle| match *handle.0.lock().unwrap() {
+            ConnectionHandleInner::Connected { ref conn, .. } => conn.is_closed(),
+            ConnectionHandleInner::Connect(_) => panic!("the first query connected"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !has_ended(&handle) {
+            assert!(Instant::now() < deadline, "the closed connection never ended");
+            runtime
+                .block_on(Delay::new(Instant::now() + Duration::from_millis(10)))
+                .unwrap();
+        }
+
+        runtime
+            .block_on(handle.send(request()))
+            .expect("query after the peer closed the connection");
+        server.join().expect("the server answers on both connections");
     }
 }

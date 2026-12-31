@@ -122,14 +122,13 @@ where
 
                     debug!("sending message via: {}", self.io_stream);
 
-                    match serial_response.send_response(self.io_stream.send_message(dns_request)) {
-                        Ok(()) => (),
-                        Err(_) => {
-                            warn!("failed to associate send_message response to the sender");
-                            return Err(
-                                "failed to associate send_message response to the sender".into()
-                            );
-                        }
+                    // the requester dropped its response future, the query was cancelled; the
+                    // connection still serves every other request, so carry on with the next one
+                    if serial_response
+                        .send_response(self.io_stream.send_message(dns_request))
+                        .is_err()
+                    {
+                        debug!("request was cancelled, dropping its response");
                     }
                 }
                 // On not ready, this is our time to return...
@@ -232,11 +231,18 @@ where
                         Ok(Async::NotReady) => return Ok(Async::NotReady),
                         Err(error) => {
                             debug!("stream errored while connecting: {:?}", error);
+                            let mut outbound_messages = outbound_messages
+                                .take()
+                                .expect("cannot poll after complete");
+                            // No request can be served any more: closing the queue lets the
+                            // ones already in it receive the error and then ends this future,
+                            // even while handles are still alive, so that the handles report
+                            // the connection as closed instead of handing this error to every
+                            // later request.
+                            outbound_messages.close();
                             next = DnsExchangeConnectInner::FailAll {
                                 error,
-                                outbound_messages: outbound_messages
-                                    .take()
-                                    .expect("cannot poll after complete"),
+                                outbound_messages,
                             }
                         }
                     };
@@ -261,5 +267,184 @@ where
 
             *self = next;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+    use std::io;
+
+    use failure::Fail;
+    use futures::future;
+
+    use super::*;
+    use crate::op::Message;
+    use crate::xfer::{BufDnsRequestStreamHandle, DnsHandle};
+
+    /// `EMFILE`: the process is out of file descriptors.
+    const EMFILE: i32 = 24;
+
+    /// A sender whose stream never yields: this test is decided by the connect future alone.
+    struct NeverReady;
+
+    impl fmt::Display for NeverReady {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "NeverReady")
+        }
+    }
+
+    impl Stream for NeverReady {
+        type Item = ();
+        type Error = ProtoError;
+
+        fn poll(&mut self) -> Poll<Option<()>, ProtoError> {
+            Ok(Async::NotReady)
+        }
+    }
+
+    impl DnsRequestSender for NeverReady {
+        type DnsResponseFuture = Box<dyn Future<Item = DnsResponse, Error = ProtoError> + Send>;
+
+        fn send_message(&mut self, _message: DnsRequest) -> Self::DnsResponseFuture {
+            Box::new(future::empty())
+        }
+
+        fn error_response(error: ProtoError) -> Self::DnsResponseFuture {
+            Box::new(future::err(error))
+        }
+
+        fn shutdown(&mut self) {}
+
+        fn is_shutdown(&self) -> bool {
+            false
+        }
+    }
+
+    /// A sender that answers every request at once with an empty message, and ends once it is
+    /// shut down.
+    #[derive(Default)]
+    struct Answering {
+        shutdown: bool,
+    }
+
+    impl fmt::Display for Answering {
+        fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            write!(f, "Answering")
+        }
+    }
+
+    impl Stream for Answering {
+        type Item = ();
+        type Error = ProtoError;
+
+        fn poll(&mut self) -> Poll<Option<()>, ProtoError> {
+            if self.shutdown {
+                Ok(Async::Ready(None))
+            } else {
+                Ok(Async::NotReady)
+            }
+        }
+    }
+
+    impl DnsRequestSender for Answering {
+        type DnsResponseFuture = Box<dyn Future<Item = DnsResponse, Error = ProtoError> + Send>;
+
+        fn send_message(&mut self, _message: DnsRequest) -> Self::DnsResponseFuture {
+            Box::new(future::ok(Message::new().into()))
+        }
+
+        fn error_response(error: ProtoError) -> Self::DnsResponseFuture {
+            Box::new(future::err(error))
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdown = true;
+        }
+
+        fn is_shutdown(&self) -> bool {
+            self.shutdown
+        }
+    }
+
+    fn os_error(error: &ProtoError) -> Option<i32> {
+        Fail::cause(error)
+            .and_then(|c| c.downcast_ref::<io::Error>())
+            .and_then(io::Error::raw_os_error)
+    }
+
+    #[test]
+    fn a_failed_connection_reports_its_os_error_to_every_request() {
+        let connect = future::err::<NeverReady, ProtoError>(ProtoError::from(
+            io::Error::from_raw_os_error(EMFILE),
+        ));
+
+        let (exchange, handle) = DnsExchange::connect(connect);
+        let mut handle = BufDnsRequestStreamHandle::new(handle);
+        // Both requests are queued before the connect future is first polled, so the fan-out
+        // sees each of them.
+        let responses = vec![handle.send(Message::new()), handle.send(Message::new())];
+
+        let connect_error = exchange.wait().err().expect("the connection should fail");
+        assert_eq!(os_error(&connect_error), Some(EMFILE));
+
+        for (i, response) in responses.into_iter().enumerate() {
+            let response_error = response.wait().err().expect("the request should fail");
+            assert_eq!(
+                os_error(&response_error),
+                Some(EMFILE),
+                "the error fanned out to request {} keeps its cause",
+                i
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_connection_ends_while_its_handle_is_still_held() {
+        let connect = future::err::<NeverReady, _>(ProtoError::from(
+            io::Error::from_raw_os_error(EMFILE),
+        ));
+
+        let (mut exchange, handle) = DnsExchange::connect(connect);
+        let mut handle = BufDnsRequestStreamHandle::new(handle);
+        let cancelled = handle.send(Message::new());
+        let kept = handle.send(Message::new());
+        // One requester gives up before the connection fails; the handle itself stays alive,
+        // as the one a name server shares between its queries does.
+        drop(cancelled);
+        assert!(!handle.is_closed());
+
+        // A single poll, so that a connection left waiting for its handles fails the test
+        // instead of hanging it.
+        let polled = future::lazy(|| exchange.poll()).wait();
+        let connect_error = polled.err().expect("the connection should end with its error");
+        assert_eq!(os_error(&connect_error), Some(EMFILE));
+
+        let response_error = kept.wait().err().expect("the queued request should fail");
+        assert_eq!(os_error(&response_error), Some(EMFILE));
+        assert!(
+            handle.is_closed(),
+            "the handle reports the failed connection as closed"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_request_does_not_end_the_exchange_for_the_others() {
+        let (exchange, handle) =
+            DnsExchange::connect(future::ok::<_, ProtoError>(Answering::default()));
+        let mut handle = BufDnsRequestStreamHandle::new(handle);
+        let cancelled = handle.send(Message::new());
+        let kept = handle.send(Message::new());
+        // The first requester gives up before the exchange gets to its request.
+        drop(cancelled);
+        // Dropping the handle lets the exchange finish once both requests are taken.
+        drop(handle);
+
+        exchange
+            .and_then(|exchange| exchange)
+            .wait()
+            .expect("the exchange should end cleanly");
+        kept.wait()
+            .expect("the other request should get its response");
     }
 }
